@@ -2,6 +2,7 @@ import nodemailer from 'nodemailer';
 import { randomInt } from 'node:crypto';
 import { allow, emailOf, digest } from '@/lib/identity';
 import { prisma } from '@/lib/prisma';
+import { codeEmail } from '@/lib/codeEmail';
 export async function POST(request) {
   try {
     const email = emailOf((await request.json()).email);
@@ -31,11 +32,7 @@ export async function POST(request) {
       await mail.sendMail({
         from: 'DropX <' + sender + '>',
         to: email,
-        subject: 'Ton code DropX',
-        text:
-          'Code de connexion DropX : ' +
-          code +
-          '. Il expire dans 10 minutes. Ne le partage avec personne.',
+        ...codeEmail({ code, email, minutes: 10, site: process.env.NEXT_PUBLIC_APP_URL }),
       });
     } catch {
       await prisma.verification.deleteMany({ where: { email, digest: record.digest } });

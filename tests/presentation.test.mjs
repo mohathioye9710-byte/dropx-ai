@@ -135,3 +135,24 @@ test('Modèle OpenAI réglable et température adaptée', async () => {
   assert.deepEqual(sampling('gpt-5.4', 0.7), {});
   assert.deepEqual(sampling('gpt-4.1', 0.7), { temperature: 0.7 });
 });
+
+test('E-mail du code : HTML soigné, texte brut et adresse échappée', async () => {
+  const { codeEmail } = await import('../src/lib/codeEmail.js');
+  const m = codeEmail({ code: '042917', email: 'a<b>@example.invalid', site: 'https://dropx-ai.vercel.app/' });
+  assert.equal(m.subject, '042917 est ton code DropX');
+  assert.match(m.text, /042917/);
+  assert.equal((m.html.match(/>\d<\/div>/g) || []).length, 6);
+  assert.ok(!m.html.includes('a<b>'));
+  assert.match(m.html, /href="https:\/\/dropx-ai\.vercel\.app"/);
+  assert.ok(!codeEmail({ code: '1', email: 'x@y.z', site: 'javascript:alert(1)' }).html.includes('javascript:'));
+});
+
+test('Administrateurs définis par ADMIN_EMAILS', async () => {
+  const { isAdmin } = await import('../src/lib/admin.js');
+  const env = { ADMIN_EMAILS: 'Boss@Example.com, autre@example.com' };
+  assert.equal(isAdmin('boss@example.com', env), true);
+  assert.equal(isAdmin(' BOSS@example.com ', env), true);
+  assert.equal(isAdmin('client@example.com', env), false);
+  assert.equal(isAdmin('boss@example.com', {}), false);
+  assert.equal(isAdmin('', env), false);
+});

@@ -2,12 +2,19 @@ import { prisma } from '@/lib/prisma';
 import { merchant, denied } from '@/lib/access';
 import { plain } from '@/lib/catalog';
 import { redeem } from '@/lib/identity';
+import { isAdmin } from '@/lib/admin';
 const select = { name: true, email: true, preferences: true, planUntil: true, subscription: true };
 export async function GET() {
   const id = await merchant();
   if (!id) return denied();
   const user = await prisma.user.findUnique({ where: { id }, select });
-  return Response.json({ ...user, subscription: !!user.subscription, pro: user.planUntil > new Date() });
+  const admin = isAdmin(user.email);
+  return Response.json({
+    ...user,
+    subscription: !!user.subscription,
+    admin,
+    pro: admin || user.planUntil > new Date(),
+  });
 }
 export async function PATCH(req) {
   const id = await merchant();

@@ -114,10 +114,11 @@ export default function Settings() {
         )}
       </section>
       <section className="panel stack">
-        <h2>DropX {user.pro ? 'Pro' : 'Gratuit'}</h2>
+        <h2>DropX {user.admin ? 'Administrateur' : user.pro ? 'Pro' : 'Gratuit'}</h2>
         <p>
-          Une boutique · {user.pro ? 100 : 10} opérations IA ou média et {user.pro ? 5 : 1} demande(s)
-          vidéo par jour. Le rendu nécessite un service vidéo actif.
+          Une boutique · {user.admin ? 1000 : user.pro ? 100 : 10} opérations IA ou média et{' '}
+          {user.admin ? 25 : user.pro ? 5 : 1} demande(s) vidéo par jour. Le rendu nécessite un service
+          vidéo actif.
         </p>
         {billing.price && (
           <p>Pro · {billing.price} · Renouvellement automatique. Gestion et résiliation via Stripe.</p>
