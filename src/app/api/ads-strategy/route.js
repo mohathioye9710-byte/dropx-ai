@@ -1,10 +1,14 @@
+import { guard } from '@/lib/access';
 import { NextResponse } from 'next/server';
 import OpenAI from 'openai';
 import { prisma } from '@/lib/prisma';
-import { getServerSession } from "next-auth/next";
-import { authOptions } from "@/app/api/auth/[...nextauth]/route";
+import { getServerSession } from 'next-auth/next';
+import { authOptions } from '@/lib/auth';
+import { textModel } from '@/lib/ai';
 
 export async function POST(req) {
+  const access = await guard(req, 'ai');
+  if (access.error) return access.error;
   try {
     const session = await getServerSession(authOptions);
     if (!session?.user?.id) {
@@ -15,8 +19,8 @@ export async function POST(req) {
 
     if (!process.env.OPENAI_API_KEY) {
       return NextResponse.json(
-        { error: 'OpenAI API key not configured. Please add OPENAI_API_KEY to your .env.local file.' },
-        { status: 500 }
+        { error: 'Service de rédaction non configuré.' },
+        { status: 500 },
       );
     }
 
@@ -25,7 +29,7 @@ export async function POST(req) {
     });
 
     const prompt = `
-      You are an expert digital marketing consultant for dropshipping stores.
+      Respond in French for Senegal, without unverified promises. You are an expert digital marketing consultant for dropshipping stores.
       I am building an ad strategy for my product.
       Product Name: "${productName}"
       Brand Positioning: "${positioning}"
@@ -45,9 +49,9 @@ export async function POST(req) {
     `;
 
     const completion = await openai.chat.completions.create({
-      messages: [{ role: "user", content: prompt }],
-      model: "gpt-4o-mini",
-      response_format: { type: "json_object" }
+      messages: [{ role: 'user', content: prompt }],
+      model: textModel('ADS'),
+      response_format: { type: 'json_object' },
     });
 
     const result = JSON.parse(completion.choices[0].message.content);
@@ -57,17 +61,14 @@ export async function POST(req) {
       data: {
         userId: session.user.id,
         type: 'AD_STRATEGY',
-        description: `Generated Ad Strategy for "${productName}"`,
-        metadata: result
-      }
+        description: `Proposition publicitaire pour "${productName}"`,
+        metadata: result,
+      },
     });
 
     return NextResponse.json(result);
   } catch (error) {
     console.error('OpenAI/Prisma Error:', error);
-    return NextResponse.json(
-      { error: 'Failed to generate AI strategy. ' + error.message },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Stratégie indisponible' }, { status: 500 });
   }
 }

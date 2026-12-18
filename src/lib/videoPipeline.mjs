@@ -1,60 +1,7 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-// ---------------------------------------------------------------------------
-// Voix françaises NATIVES (France) de la bibliothèque ElevenLabs.
-// Utilisables directement par ID avec le modèle eleven_multilingual_v2.
-// ---------------------------------------------------------------------------
-export const FR_VOICES = {
-  victoria: { id: 'O31r762Gb3WFygrEOGh0', label: 'Victoria', desc: 'Créatrice de contenu, jeune, naturelle (Paris)', gender: 'female' },
-  audrey:   { id: 'McVZB9hVxVSk3Equu8EH', label: 'Audrey',   desc: 'Commerciale énergique, ton publicitaire',      gender: 'female' },
-  leo:      { id: 'AfbuxQ9DVtS4azaxN1W7', label: 'Léo',      desc: 'Rassurant et dynamique (Paris)',              gender: 'male' },
-  hugo:     { id: 'DbbNuBL7lf62XwY7arQb', label: 'Hugo',     desc: 'Jeune, sérieux et professionnel',             gender: 'male' },
-  nicolas:  { id: 'AmMsHJaCw4BtwV3KoUXF', label: 'Nicolas',  desc: 'Convaincant et lumineux',                     gender: 'male' },
-  theo:     { id: 'NyxenPOqNyllHIzSoPbJ', label: 'Théo',     desc: 'Chaleureux et jeune',                         gender: 'male' }
-};
-
-export const DEFAULT_VOICE = 'victoria';
-
-export function resolveVoice(key) {
-  return FR_VOICES[key] || FR_VOICES[DEFAULT_VOICE];
-}
-
-// ---------------------------------------------------------------------------
-// 1. Voix off ElevenLabs + horodatage caractère par caractère
-// ---------------------------------------------------------------------------
-export async function generateVoice({ text, voiceKey, apiKey }) {
-  const voice = resolveVoice(voiceKey);
-  const res = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${voice.id}/with-timestamps?output_format=mp3_44100_128`,
-    {
-      method: 'POST',
-      headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        model_id: 'eleven_multilingual_v2',
-        language_code: 'fr',
-        voice_settings: {
-          stability: 0.42,
-          similarity_boost: 0.8,
-          style: 0.4,
-          use_speaker_boost: true,
-          speed: 1.03
-        }
-      })
-    }
-  );
-  if (!res.ok) {
-    throw new Error(`ElevenLabs ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  }
-  const json = await res.json();
-  return {
-    audio: Buffer.from(json.audio_base64, 'base64'),
-    alignment: json.alignment
-  };
-}
-
+export { generateVoice, resolveVoice, DEFAULT_VOICE, FR_VOICES } from './voice.mjs';
 // ---------------------------------------------------------------------------
 // 2. Replicate : upload de fichiers + Kling Avatar v2
 // ---------------------------------------------------------------------------
@@ -64,7 +11,7 @@ export async function replicateUpload({ buffer, filename, contentType, token }) 
   const res = await fetch('https://api.replicate.com/v1/files', {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
-    body: form
+    body: form,
   });
   if (!res.ok) {
     throw new Error(`Replicate upload ${res.status}: ${(await res.text()).slice(0, 200)}`);
@@ -82,9 +29,9 @@ export async function startAvatarPrediction({ imageUrl, audioUrl, prompt, qualit
         image: imageUrl,
         audio: audioUrl,
         mode: quality === 'pro' ? 'pro' : 'std',
-        prompt
-      }
-    })
+        prompt,
+      },
+    }),
   });
   const json = await res.json();
   if (!res.ok) {
@@ -95,7 +42,7 @@ export async function startAvatarPrediction({ imageUrl, audioUrl, prompt, qualit
 
 export async function getPrediction({ id, token }) {
   const res = await fetch(`https://api.replicate.com/v1/predictions/${id}`, {
-    headers: { Authorization: `Bearer ${token}` }
+    headers: { Authorization: `Bearer ${token}` },
   });
   return res.json();
 }
@@ -103,7 +50,7 @@ export async function getPrediction({ id, token }) {
 // ---------------------------------------------------------------------------
 // 3. Sous-titres animés façon TikTok (ASS) à partir des timestamps
 // ---------------------------------------------------------------------------
-function toWords(alignment) {
+function toWords(alignment, original = false) {
   const chars = alignment.characters;
   const starts = alignment.character_start_times_seconds;
   const ends = alignment.character_end_times_seconds;
@@ -112,7 +59,10 @@ function toWords(alignment) {
   for (let i = 0; i < chars.length; i++) {
     const c = chars[i];
     if (/\s/.test(c)) {
-      if (cur) { words.push(cur); cur = null; }
+      if (cur) {
+        words.push(cur);
+        cur = null;
+      }
       continue;
     }
     if (!cur) cur = { text: '', start: starts[i], end: ends[i] };
@@ -124,7 +74,12 @@ function toWords(alignment) {
     .map((w) => ({
       ...w,
       endsPhrase: /[.!?…]$/.test(w.text),
-      text: w.text.replace(/[{}\\]/g, '').replace(/[,.;:…]+/g, '').toUpperCase()
+      text: original
+        ? w.text.replace(/[<>]/g, '')
+        : w.text
+            .replace(/[{}\\]/g, '')
+            .replace(/[,.;:…]+/g, '')
+            .toUpperCase(),
     }))
     .filter((w) => w.text.length > 0);
 }
@@ -148,6 +103,23 @@ function chunkWords(words, maxWords = 3, maxChars = 20) {
   return chunks;
 }
 
+function timeSrt(seconds) {
+  return new Date(Math.max(0, Math.round(seconds * 1000))).toISOString().slice(11, 23).replace('.', ',');
+}
+export function buildSrt(alignment) {
+  const chunks = chunkWords(toWords(alignment, true), 8, 42);
+  return (
+    chunks
+      .map((words, i) =>
+        [
+          i + 1,
+          timeSrt(words[0].start) + ' --> ' + timeSrt(words.at(-1).end),
+          words.map((w) => w.text).join(' '),
+        ].join('\n'),
+      )
+      .join('\n\n') + '\n'
+  );
+}
 function assTime(t) {
   const cs = Math.max(0, Math.round(t * 100));
   const h = Math.floor(cs / 360000);
@@ -158,6 +130,12 @@ function assTime(t) {
 }
 
 export function buildAss({ alignment, duration, badgeText, ctaText }) {
+  const cleanBanner = (v) =>
+    String(v || '')
+      .replace(/[{}\\\r\n]/g, '')
+      .slice(0, 80);
+  badgeText = cleanBanner(badgeText);
+  ctaText = cleanBanner(ctaText);
   const WHITE = '&H00FFFFFF&';
   const YELLOW = '&H0000D7FF&'; // BGR de #FFD700
 
@@ -186,7 +164,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   if (ctaText) {
     const ctaStart = Math.max(0, duration * 0.62);
     lines.push(
-      `Dialogue: 0,${assTime(ctaStart)},${assTime(duration)},Cta,,0,0,0,,{\\fscx90\\fscy90\\t(0,180,\\fscx100\\fscy100)}${ctaText}`
+      `Dialogue: 0,${assTime(ctaStart)},${assTime(duration)},Cta,,0,0,0,,{\\fscx90\\fscy90\\t(0,180,\\fscx100\\fscy100)}${ctaText}`,
     );
   }
 
@@ -195,9 +173,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for (let i = 0; i < chunk.length; i++) {
       const start = chunk[i].start;
       const end = i + 1 < chunk.length ? chunk[i + 1].start : Math.min(chunk[i].end + 0.12, duration);
-      const text = chunk
-        .map((w, j) => `{\\c${j === i ? YELLOW : WHITE}}${w.text}`)
-        .join(' ');
+      const text = chunk.map((w, j) => `{\\c${j === i ? YELLOW : WHITE}}${w.text}`).join(' ');
       const pop = i === 0 ? '{\\fscx88\\fscy88\\t(0,110,\\fscx100\\fscy100)}' : '';
       lines.push(`Dialogue: 1,${assTime(start)},${assTime(end)},Caption,,0,0,0,,${pop}${text}`);
     }
@@ -211,9 +187,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 // ---------------------------------------------------------------------------
 export function runFfmpeg(args, cwd) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(process.env.FFMPEG_PATH || 'ffmpeg', args, { cwd });
+    const proc = spawn(process.env.FFMPEG_PATH || 'ffmpeg', args, {
+      cwd,
+      windowsHide: true,
+      timeout: 600000,
+    });
     let stderr = '';
-    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
     proc.on('error', reject);
     proc.on('close', (code) => {
       if (code === 0) resolve(stderr);
@@ -222,34 +204,41 @@ export function runFfmpeg(args, cwd) {
   });
 }
 
-export async function burnSubtitles({ workDir, fontsSrcDir }) {
-  const fontsDir = path.join(workDir, 'fonts');
-  fs.mkdirSync(fontsDir, { recursive: true });
-  for (const f of fs.readdirSync(fontsSrcDir)) {
-    fs.copyFileSync(path.join(fontsSrcDir, f), path.join(fontsDir, f));
-  }
+export async function burnSubtitles({ workDir }) {
   // Chemins relatifs + cwd = dossier du job : évite l'enfer d'échappement Windows (C:\...)
   await runFfmpeg(
     [
       '-y',
-      '-i', 'avatar.mp4',
-      '-i', 'voice.mp3',
-      '-map', '0:v:0',
-      '-map', '0:a:0?',
+      '-i',
+      'avatar.mp4',
+      '-i',
+      'voice.mp3',
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
       '-vf',
       'scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,unsharp=5:5:0.7:5:5:0.0,ass=subs.ass:fontsdir=fonts',
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-crf', '17',
-      '-pix_fmt', 'yuv420p',
-      '-r', '30',
-      '-c:a', 'aac',
-      '-b:a', '256k',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '17',
+      '-pix_fmt',
+      'yuv420p',
+      '-r',
+      '30',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '256k',
       '-shortest',
-      '-movflags', '+faststart',
-      'out.mp4'
+      '-movflags',
+      '+faststart',
+      'out.mp4',
     ],
-    workDir
+    workDir,
   );
   return path.join(workDir, 'out.mp4');
 }
@@ -263,9 +252,15 @@ export async function burnSubtitles({ workDir, fontsSrcDir }) {
 // ---------------------------------------------------------------------------
 export function probeDuration(file, cwd) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(process.env.FFMPEG_PATH || 'ffmpeg', ['-i', file], { cwd });
+    const proc = spawn(process.env.FFMPEG_PATH || 'ffmpeg', ['-i', file], {
+      cwd,
+      windowsHide: true,
+      timeout: 600000,
+    });
     let stderr = '';
-    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
     proc.on('error', reject);
     proc.on('close', () => {
       const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr);
@@ -278,7 +273,7 @@ export function probeDuration(file, cwd) {
 export async function mixMusic({ workDir, volume = 0.18, startOffset = 0 }) {
   // base.mp4 = vidéo avec voix seule, music.mp3 = piste choisie (relatifs au workDir)
   const dur = await probeDuration('base.mp4', workDir);
-  const vol = Math.min(1.5, Math.max(0.05, Number(volume) || 0.18));
+  const vol = Math.min(1.5, Math.max(0, Number.isFinite(volume) ? volume : 0.18));
   const offset = Math.max(0, Number(startOffset) || 0);
   const fadeOutStart = Math.max(0, dur - 1.2).toFixed(2);
 
@@ -297,27 +292,37 @@ export async function mixMusic({ workDir, volume = 0.18, startOffset = 0 }) {
     '[music_prep][sc]sidechaincompress=threshold=0.06:ratio=2.2:attack=25:release=200:makeup=1.0[ducked_music]',
     '[voice][ducked_music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,' +
       'loudnorm=I=-18.5:TP=-2.0:LRA=7,' +
-      'alimiter=limit=0.90[a]'
+      'alimiter=limit=0.90[a]',
   ].join(';');
 
   await runFfmpeg(
     [
       '-y',
-      '-i', 'base.mp4',
-      '-ss', String(offset),
-      '-i', 'music.mp3',
-      '-filter_complex', filter,
-      '-map', '0:v:0',
-      '-map', '[a]',
-      '-c:v', 'copy',
-      '-c:a', 'aac',
-      '-b:a', '320k',
-      '-ar', '48000',
-      '-movflags', '+faststart',
-      'mixed.mp4'
+      '-i',
+      'base.mp4',
+      '-ss',
+      String(offset),
+      '-i',
+      'music.mp3',
+      '-filter_complex',
+      filter,
+      '-map',
+      '0:v:0',
+      '-map',
+      '[a]',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '320k',
+      '-ar',
+      '48000',
+      '-movflags',
+      '+faststart',
+      'mixed.mp4',
     ],
-    workDir
+    workDir,
   );
   return path.join(workDir, 'mixed.mp4');
 }
-

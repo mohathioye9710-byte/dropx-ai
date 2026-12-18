@@ -1,0 +1,10 @@
+scratch/
+data/
+.env*
+*.sql
+*.bak
+*.log
+*.txt
+AUDIT-DROPX-SENEGAL.md
+CORRECTIFS-DROPX.md
+tests/

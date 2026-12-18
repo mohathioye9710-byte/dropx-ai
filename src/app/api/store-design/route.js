@@ -1,45 +1,61 @@
+function validBrand(b) {
+  const keys = [
+    'primary',
+    'secondary',
+    'background',
+    'text',
+    'buttonBg',
+    'buttonText',
+    'announcementBg',
+    'announcementText',
+  ];
+  return (
+    keys.every((k) => typeof b?.colors?.[k] === 'string' && /^#[0-9a-f]{6}$/i.test(b.colors[k])) &&
+    ['announcementText', 'heroTitle', 'heroSubtitle', 'aboutText', 'storeName', 'vibe', 'font'].every(
+      (k) => typeof b[k] === 'string' && b[k].length <= 1500 && !/[<>{}]/.test(b[k]),
+    )
+  );
+}
+import { guard } from '@/lib/access';
 import { NextResponse } from 'next/server';
-import { getServerSession } from "next-auth/next";
-import { authOptions } from "@/app/api/auth/[...nextauth]/route";
-import { prisma } from "@/lib/prisma";
+import { getServerSession } from 'next-auth/next';
+import { authOptions } from '@/lib/auth';
 import OpenAI from 'openai';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 export const fetchCache = 'force-no-store';
 
+import { connection, version } from '@/lib/shopify';
+import { textModel, sampling } from '@/lib/ai';
 async function getShopifyCredentials(userId) {
-  const integration = await prisma.integration.findUnique({
-    where: { userId_platform: { userId, platform: "shopify" } }
-  });
-  if (!integration || integration.status !== 'connected') return null;
-  const creds = JSON.parse(integration.keyData);
-  
-  // Use either the new OAuth format (domain/token) or legacy format (shopUrl/accessToken)
-  const rawShopUrl = creds.domain || creds.shopUrl || "";
-  const shopUrl = rawShopUrl.trim().replace(/^https?:\/\//, '').replace(/\/$/, '');
-  const adminToken = creds.token || creds.accessToken || creds.clientSecret;
-  
-  if (!shopUrl || !adminToken) return null;
-  return { shopUrl, adminToken };
+  const shop = await connection(userId);
+  return shop ? { shopUrl: shop.domain, adminToken: shop.token } : null;
 }
-
 // Helper pour modifier récursivement les templates JSON (ex: index.json, header-group.json)
 function updateTemplateBlocks(obj, branding, isAnnouncement = false) {
   if (!obj || typeof obj !== 'object') return;
-  
+
   if (obj.type === 'heading' && obj.settings && typeof obj.settings.heading === 'string') {
     obj.settings.heading = branding.heroTitle;
   }
   // Horizon uses 'text' blocks with type_preset: 'h2' as headings
   if (obj.type === 'text' && obj.settings && typeof obj.settings.text === 'string' && !isAnnouncement) {
-    if (obj.settings.type_preset === 'h1' || obj.settings.type_preset === 'h2' || obj.settings.type_preset === 'h3') {
+    if (
+      obj.settings.type_preset === 'h1' ||
+      obj.settings.type_preset === 'h2' ||
+      obj.settings.type_preset === 'h3'
+    ) {
       obj.settings.text = `<p>${branding.heroTitle}</p>`;
     } else if (obj.settings.text.length < 100) {
       obj.settings.text = `<p>${branding.heroSubtitle}</p>`;
     }
   }
-  if ((obj.type === 'announcement' || obj.type === '_announcement' || obj.type === 'announcement-bar') && obj.settings && typeof obj.settings.text === 'string') {
+  if (
+    (obj.type === 'announcement' || obj.type === '_announcement' || obj.type === 'announcement-bar') &&
+    obj.settings &&
+    typeof obj.settings.text === 'string'
+  ) {
     obj.settings.text = branding.announcementText;
   }
   if (obj.type === 'button' && obj.settings && typeof obj.settings.label === 'string') {
@@ -56,15 +72,21 @@ function updateTemplateBlocks(obj, branding, isAnnouncement = false) {
 }
 
 export async function POST(req) {
+  const access = await guard(req, 'ai');
+  if (access.error) return access.error;
   try {
     const session = await getServerSession(authOptions);
-    if (!session?.user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    if (!session?.user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
     const body = await req.json();
     const { action, niche, autoTheme } = body;
 
     const shopCreds = await getShopifyCredentials(session.user.id);
-    if (!shopCreds) return NextResponse.json({ error: "Boutique Shopify non connectée ou identifiants incomplets." }, { status: 400 });
+    if (!shopCreds)
+      return NextResponse.json(
+        { error: 'Boutique Shopify non connectée ou identifiants incomplets.' },
+        { status: 400 },
+      );
 
     const { shopUrl, adminToken } = shopCreds;
     const headers = { 'X-Shopify-Access-Token': adminToken, 'Content-Type': 'application/json' };
@@ -74,35 +96,42 @@ export async function POST(req) {
     // ========================
     if (action === 'generate') {
       const { niche } = body;
-      if (!process.env.OPENAI_API_KEY) return NextResponse.json({ error: "Clé OpenAI manquante." }, { status: 500 });
+      if (!process.env.OPENAI_API_KEY)
+        return NextResponse.json({ error: 'Clé OpenAI manquante.' }, { status: 500 });
 
-      let shopName = 'My Store';
+      let shopName = 'Ma boutique';
       try {
-        const res = await fetch(`https://${shopUrl}/admin/api/2024-04/shop.json`, { headers });
+        const res = await fetch(`https://${shopUrl}/admin/api/${version}/shop.json`, { headers });
         const data = await res.json();
         shopName = data.shop?.name || shopName;
-      } catch (e) { console.error('[Store Design] Shop info error:', e.message); }
+      } catch (e) {
+        console.error('[Store Design] Shop info error:', e.message);
+      }
 
       let rawProducts = [];
       let productsList = [];
       try {
-        const res = await fetch(`https://${shopUrl}/admin/api/2024-04/products.json?limit=10`, { headers });
+        const res = await fetch(`https://${shopUrl}/admin/api/${version}/products.json?limit=10`, {
+          headers,
+        });
         const data = await res.json();
-        rawProducts = (data.products || []).map(p => ({
+        rawProducts = (data.products || []).map((p) => ({
           id: p.id,
           title: p.title,
           image: p.image?.src || null,
-          price: p.variants?.[0]?.price || '0.00'
+          price: p.variants?.[0]?.price || '0.00',
         }));
-        productsList = rawProducts.map(p => p.title);
-      } catch (e) { console.error('[Store Design] Products error:', e.message); }
+        productsList = rawProducts.map((p) => p.title);
+      } catch (e) {
+        console.error('[Store Design] Products error:', e.message);
+      }
 
       const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    const themeRules = autoTheme 
-      ? `- You MUST generate a beautiful, premium color palette ("colors" object). \nCRITICAL: ONLY use pale, muted, and pastel colors (e.g. pale sage green, soft beige, dusty rose). ABSOLUTELY NO bright, neon, or flashy colors. The 'primary' color MUST be a soft, pale pastel shade.\n- YOU MUST deduce the overarching niche/theme of the store by analyzing the actual products listed (e.g. if you see toothbrushes, the niche is 'oral hygiene').\n- ALL copywriting (Hero text, About text, etc.) MUST be heavily tailored to this deduced niche.`
-      : `- You MUST use the exact colors provided in the JSON template above. Do not change them.`;
+      const themeRules = autoTheme
+        ? `- You MUST generate a beautiful, premium color palette ("colors" object). \nCRITICAL: ONLY use pale, muted, and pastel colors (e.g. pale sage green, soft beige, dusty rose). ABSOLUTELY NO bright, neon, or flashy colors. The 'primary' color MUST be a soft, pale pastel shade.\n- YOU MUST deduce the overarching niche/theme of the store by analyzing the actual products listed (e.g. if you see toothbrushes, the niche is 'oral hygiene').\n- ALL copywriting (Hero text, About text, etc.) MUST be heavily tailored to this deduced niche.`
+        : `- You MUST use the exact colors provided in the JSON template above. Do not change them.`;
 
-    const prompt = `You are an expert Shopify store designer, brand strategist, and elite UI/UX designer.
+      const prompt = `You are an expert Shopify store designer, brand strategist, and elite UI/UX designer.
 
 The user has a Shopify store:
 - Current name: "${shopName}"
@@ -111,12 +140,12 @@ The user has a Shopify store:
 
 IMPORTANT: Base your branding on the ACTUAL PRODUCTS listed above.
 
-Generate a complete, HIGH-CONVERTING, PREMIUM brand redesign. 
+Generate a complete, HIGH-CONVERTING, PREMIUM brand redesign.
 We want clean, professional, and elegant e-commerce aesthetics. NEVER output dark or neon futuristic "AI" styles. Use clean white or very light backgrounds, highly readable typography.
 
 Return ONLY valid JSON:
 {
-  "announcementText": "Short announcement bar in French with an emoji (e.g. '✨ Nouvelle Collection | ⚡ Expédition 24h')",
+  "announcementText": "Short announcement in French. Never invent shipping, discounts, reviews, guarantees or service availability.",
   "heroTitle": "Extremely punchy, modern hero headline in French (max 6 words, Apple-style copywriting)",
   "heroSubtitle": "Hero subtitle in French (1 short sentence, max 12 words, very impactful)",
   "aboutText": "Premium 'About' paragraph in French (2-3 sentences, emotional brand story)",
@@ -142,20 +171,28 @@ ${themeRules}
 - All text must be dark and highly readable.
 - IMPORTANT: Be extremely creative with the copy (heroTitle, subtitle, etc). Here is a unique seed to force variation in copy: ${Math.random()}`;
 
+      const designModel = textModel('DESIGN');
       const completion = await openai.chat.completions.create({
-        messages: [{ role: "user", content: prompt }],
-        model: "gpt-4o",
-        temperature: 0.9,
-        response_format: { type: "json_object" }
+        messages: [{ role: 'user', content: prompt }],
+        model: designModel,
+        ...sampling(designModel, 0.9),
+        response_format: { type: 'json_object' },
       });
 
       const branding = JSON.parse(completion.choices[0].message.content);
-      branding.storeName = shopName; // Override with actual store name
-      console.log('[Store Design] ✅ AI branding generated:', branding.storeName, '| Vibe:', branding.vibe);
+      branding.storeName = shopName;
+      if (!validBrand(branding))
+        return Response.json({ error: 'Proposition incomplète. Réessaie.' }, { status: 422 }); // Override with actual store name
+      console.log(
+        '[Store Design] ✅ AI branding generated:',
+        branding.storeName,
+        '| Vibe:',
+        branding.vibe,
+      );
 
       return NextResponse.json({
         branding: branding,
-        currentShop: { url: shopUrl, name: shopName, products: rawProducts }
+        currentShop: { url: shopUrl, name: shopName, products: rawProducts },
       });
     }
 
@@ -163,8 +200,10 @@ ${themeRules}
     //  ACTION: APPLY
     // ========================
     if (action === 'apply') {
+      if (!validBrand(body.branding))
+        return Response.json({ error: 'Utilise uniquement du texte simple.' }, { status: 400 });
       const { branding, niche } = body;
-      if (!branding) return NextResponse.json({ error: "Branding data manquant." }, { status: 400 });
+      if (!branding) return NextResponse.json({ error: 'Branding data manquant.' }, { status: 400 });
 
       const results = { shopName: false, theme: false, templates: false, image: false, errors: [] };
       const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
@@ -172,66 +211,59 @@ ${themeRules}
       // 0. Fetch products for DALL-E context
       let products = [];
       try {
-        const prodRes = await fetch(`https://${shopUrl}/admin/api/2024-04/products.json?limit=10`, { headers });
-        const prodData = await prodRes.json();
-        products = (prodData.products || []).map(p => p.title);
-      } catch (e) { console.error('[Store Design] Products error during apply:', e.message); }
-
-      // 1. Update shop name
-      try {
-        const res = await fetch(`https://${shopUrl}/admin/api/2024-04/shop.json`, {
-          method: 'PUT',
+        const prodRes = await fetch(`https://${shopUrl}/admin/api/${version}/products.json?limit=10`, {
           headers,
-          body: JSON.stringify({ shop: { name: branding.storeName } })
         });
-        const resBody = await res.text();
-        results.shopName = res.ok;
-        if (!res.ok) {
-          console.error('[Store Design] Shop name update failed:', res.status);
-          // We intentionally do not push this to results.errors because it's a very common 
-          // limitation on basic Shopify plans and confuses the user into thinking the design failed.
-        }
-      } catch (e) { 
-        console.error('[Store Design] Shop name error:', e.message); 
+        const prodData = await prodRes.json();
+        products = (prodData.products || []).map((p) => p.title);
+      } catch (e) {
+        console.error('[Store Design] Products error during apply:', e.message);
       }
 
+      if (!/^\d+$/.test(body.themeId))
+        return Response.json({ error: 'Choisis une copie non publiée du thème.' }, { status: 400 });
       // 2. Get the active theme
       let themeId = null;
       try {
-        const res = await fetch(`https://${shopUrl}/admin/api/2024-04/themes.json`, { headers });
+        const res = await fetch(`https://${shopUrl}/admin/api/${version}/themes.json`, { headers });
         const resText = await res.text();
-        
+
         if (!res.ok) {
           if (res.status === 403 || res.status === 401) {
             results.errors.push("⚠️ Permission 'read_themes' manquante sur Shopify.");
           }
         } else {
           const data = JSON.parse(resText);
-          const activeTheme = (data.themes || []).find(t => t.role === 'main');
+          const activeTheme = (data.themes || []).find(
+            (t) => t.role === 'unpublished' && String(t.id) === body.themeId,
+          );
           themeId = activeTheme?.id;
           console.log('[Store Design] Active theme:', activeTheme?.name, '| ID:', themeId);
         }
-      } catch (e) { 
+      } catch (e) {
         console.error('[Store Design] Themes error:', e.message);
       }
 
+      if (!themeId) return Response.json({ error: 'Copie non publiée introuvable.' }, { status: 409 });
       if (themeId) {
         // 3. GENERATE AND UPLOAD HERO IMAGE
         let uploadedImageKey = null;
         try {
           console.log('[Store Design] Generating Hero Image via DALL-E...');
-          const imagePrompt = `An ultra-premium, breathtaking hero banner image for a luxury or futuristic e-commerce store. 
-          Products: ${products.length > 0 ? products.join(', ') : (niche || branding.storeName)}. 
-          Vibe: ${branding.vibe}. 
+          const imagePrompt = `An ultra-premium, breathtaking hero banner image for a luxury or futuristic e-commerce store.
+          Products: ${products.length > 0 ? products.join(', ') : niche || branding.storeName}.
+          Vibe: ${branding.vibe}.
           Style: Cinematic lighting, hyper-realistic, 8k octane render, extremely sleek, glossy, modern aesthetic. Dark mood with striking neon or elegant rim lighting. NO TEXT anywhere in the image. High-end editorial product photography style.`;
-          
+
           const imageRes = await openai.images.generate({
-            model: "dall-e-3",
+            model: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1',
+            output_format: 'jpeg',
+            quality: 'low',
             prompt: imagePrompt,
             n: 1,
-            size: "1024x1024"
+            size: '1024x1024',
           });
-          
+
           let base64Image = null;
           if (imageRes.data && imageRes.data[0]) {
             if (imageRes.data[0].b64_json) {
@@ -248,13 +280,19 @@ ${themeRules}
             const assetPayload = {
               asset: {
                 key: 'assets/hero-ai.jpg',
-                attachment: base64Image
-              }
+                attachment: base64Image,
+              },
             };
-            const uploadRes = await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json`, {
-              method: 'PUT',
-              headers,
-              body: JSON.stringify(assetPayload)
+            const uploadRes = await fetch(
+              `https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json`,
+              {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify(assetPayload),
+              },
+            ).then((r) => {
+              if (!r.ok) results.errors.push('Écriture du thème refusée.');
+              return r;
             });
             if (uploadRes.ok) {
               uploadedImageKey = 'hero-ai.jpg';
@@ -270,16 +308,19 @@ ${themeRules}
 
         // 4. Update settings_data.json
         try {
-          const res = await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json?asset[key]=config/settings_data.json`, { headers });
+          const res = await fetch(
+            `https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json?asset[key]=config/settings_data.json`,
+            { headers },
+          );
           const data = await res.json();
-          
+
           if (data.asset && data.asset.value) {
             const settings = JSON.parse(data.asset.value);
             const currentPreset = settings.current || {};
 
             // Compatibilité DAWN v12+ (color_schemes)
             if (currentPreset.color_schemes) {
-              Object.keys(currentPreset.color_schemes).forEach(scheme => {
+              Object.keys(currentPreset.color_schemes).forEach((scheme) => {
                 if (currentPreset.color_schemes[scheme].settings) {
                   currentPreset.color_schemes[scheme].settings.background = branding.colors.background;
                   currentPreset.color_schemes[scheme].settings.text = branding.colors.text;
@@ -303,7 +344,10 @@ ${themeRules}
             }
 
             // Compatibilité HORIZON / MODERN THEMES
-            if (currentPreset.page_background_color !== undefined || currentPreset.palette_primary_button_background !== undefined) {
+            if (
+              currentPreset.page_background_color !== undefined ||
+              currentPreset.palette_primary_button_background !== undefined
+            ) {
               currentPreset.page_background_color = branding.colors.background;
               currentPreset.palette_primary_button_background = branding.colors.primary;
               currentPreset.palette_primary_button_text = branding.colors.buttonText;
@@ -319,10 +363,18 @@ ${themeRules}
 
             settings.current = currentPreset;
 
-            const writeRes = await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json`, {
-              method: 'PUT',
-              headers,
-              body: JSON.stringify({ asset: { key: 'config/settings_data.json', value: JSON.stringify(settings) } })
+            const writeRes = await fetch(
+              `https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json`,
+              {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify({
+                  asset: { key: 'config/settings_data.json', value: JSON.stringify(settings) },
+                }),
+              },
+            ).then((r) => {
+              if (!r.ok) results.errors.push('Écriture du thème refusée.');
+              return r;
             });
             results.theme = writeRes.ok;
           }
@@ -332,17 +384,20 @@ ${themeRules}
 
         // 5. Update templates/index.json (Hero, Textes, Injection de sections)
         try {
-          const res = await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json?asset[key]=templates/index.json`, { headers });
+          const res = await fetch(
+            `https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json?asset[key]=templates/index.json`,
+            { headers },
+          );
           const data = await res.json();
           if (data.asset && data.asset.value) {
             const indexJson = JSON.parse(data.asset.value);
             updateTemplateBlocks(indexJson, branding);
-            
+
             // --- NETTOYAGE DES ANCIENNES SECTIONS IA ---
-            const aiSectionKeys = Object.keys(indexJson.sections).filter(k => k.startsWith('ai_'));
-            aiSectionKeys.forEach(k => delete indexJson.sections[k]);
+            const aiSectionKeys = Object.keys(indexJson.sections).filter((k) => k.startsWith('ai_'));
+            aiSectionKeys.forEach((k) => delete indexJson.sections[k]);
             if (Array.isArray(indexJson.order)) {
-              indexJson.order = indexJson.order.filter(id => !id.startsWith('ai_'));
+              indexJson.order = indexJson.order.filter((id) => !id.startsWith('ai_'));
             }
 
             // --- INJECTION DES NOUVELLES SECTIONS VIA CUSTOM LIQUID ---
@@ -350,7 +405,7 @@ ${themeRules}
             const customHeroId = 'ai_hero_' + Math.random().toString(36).substr(2, 9);
             const customMarqueeId = 'ai_marquee_' + Math.random().toString(36).substr(2, 9);
             const customAboutId = 'ai_about_' + Math.random().toString(36).substr(2, 9);
-            
+
             // === SECTION 0: GLOBAL CSS — CLEAN DARK MODE ===
             const globalStylesHtml = `
               <style>
@@ -368,7 +423,7 @@ ${themeRules}
                 #shopify-section-header, #shopify-section-announcement-bar,
                 .header-wrapper, .header, sticky-header,
                 .header__inline-menu, .header__heading, .header__icons,
-                .shopify-section-group-header-group, 
+                .shopify-section-group-header-group,
                 .shopify-section-group-footer-group {
                   background-color: ${branding.colors.background} !important;
                   background: ${branding.colors.background} !important;
@@ -386,7 +441,7 @@ ${themeRules}
                 }
 
                 .gradient, .color-background-1, .color-background-2,
-                .footer, .shopify-section, #MainContent, .page-container, 
+                .footer, .shopify-section, #MainContent, .page-container,
                 [id^="shopify-section-"] > * {
                   background-color: transparent !important;
                   background: transparent !important;
@@ -460,7 +515,7 @@ ${themeRules}
                 }
 
                 /* Fix Header Icons (Cart, Search, Menu) */
-                .header__icon svg, .header__heading-link svg, .icon, 
+                .header__icon svg, .header__heading-link svg, .icon,
                 .icon-cart, .icon-search, .icon-account {
                   fill: ${branding.colors.text} !important;
                   color: ${branding.colors.text} !important;
@@ -521,15 +576,15 @@ ${themeRules}
               </script>
             `;
             indexJson.sections[customStylesId] = {
-              type: "custom-liquid",
-              settings: { custom_liquid: globalStylesHtml }
+              type: 'custom-liquid',
+              settings: { custom_liquid: globalStylesHtml },
             };
 
             // === SECTION 1: HERO (TOUJOURS injecté — avec image ou gradient) ===
             const heroBackground = uploadedImageKey
               ? `background-image: url('{{ '${uploadedImageKey}' | asset_url }}'); background-size: cover; background-position: center;`
               : `background: transparent;`;
-            
+
             const heroOverlay = uploadedImageKey
               ? `<div style="position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(255,255,255,0.2);"></div>`
               : '';
@@ -549,15 +604,15 @@ ${themeRules}
               </style>
             `;
             indexJson.sections[customHeroId] = {
-              type: "custom-liquid",
-              settings: { custom_liquid: heroHtml }
+              type: 'custom-liquid',
+              settings: { custom_liquid: heroHtml },
             };
-            
+
             // === SECTION 2: MARQUEE SUBTIL (bordure, pas de fond criard) ===
             const marqueeHtml = `
               <div style="background: ${branding.colors.announcementBg}; color: ${branding.colors.announcementText}; padding: 12px 0; overflow: hidden; white-space: nowrap; width: 100vw; position: relative; left: 50%; right: 50%; margin-left: -50vw; margin-right: -50vw;">
                 <div style="display: inline-block; animation: marquee 20s linear infinite; font-weight: bold; font-size: 0.85rem; letter-spacing: 2px; text-transform: uppercase;">
-                  ✦ ${branding.storeName} ✦ Qualité Premium ✦ Satisfaction Garantie ✦ Livraison Express ✦ Service 24/7 ✦ ${branding.storeName} ✦ Qualité Premium ✦ Satisfaction Garantie ✦ Livraison Express ✦ Service 24/7 ✦ ${branding.storeName} ✦ Qualité Premium ✦ Satisfaction Garantie ✦ Livraison Express ✦ Service 24/7 ✦
+                  ✦ ${branding.storeName} ✦ ${branding.announcementText} ✦ ${branding.storeName} ✦ ${branding.announcementText} ✦ ${branding.storeName} ✦ ${branding.announcementText} ✦
                 </div>
               </div>
             `;
@@ -576,34 +631,40 @@ ${themeRules}
             `;
 
             indexJson.sections[customMarqueeId] = {
-              type: "custom-liquid",
-              settings: { custom_liquid: marqueeHtml }
+              type: 'custom-liquid',
+              settings: { custom_liquid: marqueeHtml },
             };
-            
+
             indexJson.sections[customAboutId] = {
-              type: "custom-liquid",
-              settings: { custom_liquid: aboutHtml }
+              type: 'custom-liquid',
+              settings: { custom_liquid: aboutHtml },
             };
 
             // Supprimer l'ancien Hero (image_banner, hero, slideshow, etc.)
             if (Array.isArray(indexJson.order)) {
-               const heroTypes = ['hero', 'image_banner', 'slideshow', 'image-banner', 'banner'];
-               const originalHeroId = indexJson.order.find(id => {
-                 const section = indexJson.sections[id];
-                 return section && heroTypes.includes(section.type);
-               });
-               if (originalHeroId) {
-                  delete indexJson.sections[originalHeroId];
-                  indexJson.order = indexJson.order.filter(id => id !== originalHeroId);
-               }
+              const heroTypes = ['hero', 'image_banner', 'slideshow', 'image-banner', 'banner'];
+              const originalHeroId = indexJson.order.find((id) => {
+                const section = indexJson.sections[id];
+                return section && heroTypes.includes(section.type);
+              });
+              if (originalHeroId) {
+                delete indexJson.sections[originalHeroId];
+                indexJson.order = indexJson.order.filter((id) => id !== originalHeroId);
+              }
             }
 
             // Réorganiser l'ordre: styles -> hero -> marquee -> products -> about
             if (Array.isArray(indexJson.order)) {
               const newOrder = [customStylesId, customHeroId, customMarqueeId];
-              
+
               for (const id of indexJson.order) {
-                if (id === customStylesId || id === customHeroId || id === customMarqueeId || id === customAboutId) continue;
+                if (
+                  id === customStylesId ||
+                  id === customHeroId ||
+                  id === customMarqueeId ||
+                  id === customAboutId
+                )
+                  continue;
                 newOrder.push(id);
               }
 
@@ -633,10 +694,15 @@ ${themeRules}
             }
             adjustCardPadding(indexJson);
 
-            await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json`, {
+            await fetch(`https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json`, {
               method: 'PUT',
               headers,
-              body: JSON.stringify({ asset: { key: 'templates/index.json', value: JSON.stringify(indexJson) } })
+              body: JSON.stringify({
+                asset: { key: 'templates/index.json', value: JSON.stringify(indexJson) },
+              }),
+            }).then((r) => {
+              if (!r.ok) results.errors.push('Écriture du thème refusée.');
+              return r;
             });
             results.templates = true;
           }
@@ -646,35 +712,45 @@ ${themeRules}
 
         // 6. Update sections/header-group.json (Announcement Bar)
         try {
-          const res = await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json?asset[key]=sections/header-group.json`, { headers });
+          const res = await fetch(
+            `https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json?asset[key]=sections/header-group.json`,
+            { headers },
+          );
           const data = await res.json();
+          if (!data.asset?.value) results.errors.push('En-tête non disponible.');
           if (data.asset && data.asset.value) {
             const headerJson = JSON.parse(data.asset.value);
             updateTemplateBlocks(headerJson, branding, true);
-            await fetch(`https://${shopUrl}/admin/api/2024-04/themes/${themeId}/assets.json`, {
+            await fetch(`https://${shopUrl}/admin/api/${version}/themes/${themeId}/assets.json`, {
               method: 'PUT',
               headers,
-              body: JSON.stringify({ asset: { key: 'sections/header-group.json', value: JSON.stringify(headerJson) } })
+              body: JSON.stringify({
+                asset: { key: 'sections/header-group.json', value: JSON.stringify(headerJson) },
+              }),
+            }).then((r) => {
+              if (!r.ok) results.errors.push('Écriture du thème refusée.');
+              return r;
             });
           }
         } catch (e) {
-          console.error('[Store Design] header-group.json update error:', e.message);
+          results.errors.push('En-tête non actualisé.');
         }
       }
 
-      return NextResponse.json({ 
-        success: true, 
+      if (!results.image) results.errors.push('Image de couverture non actualisée.');
+      if (!results.theme || !results.templates) results.errors.push('La mise à jour est incomplète.');
+      return NextResponse.json({
+        success: results.errors.length === 0,
         results,
-        message: results.theme 
-          ? "Design extrême appliqué avec succès ! L'IA a repensé toute ta boutique." 
-          : "Erreur partielle. Vérifie les permissions Shopify."
+        message: !results.errors.length
+          ? 'Copie mise à jour. Vérifie-la dans Shopify.'
+          : 'Erreur partielle. Vérifie les permissions Shopify.',
       });
     }
 
-    return NextResponse.json({ error: "Action invalide." }, { status: 400 });
-
+    return NextResponse.json({ error: 'Action invalide.' }, { status: 400 });
   } catch (error) {
-    console.error("Store Design Error:", error);
-    return NextResponse.json({ error: "Erreur interne: " + error.message }, { status: 500 });
+    console.error('Store Design Error:', error);
+    return NextResponse.json({ error: 'Impossible de mettre à jour le thème.' }, { status: 500 });
   }
 }

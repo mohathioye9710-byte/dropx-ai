@@ -202,3 +202,30 @@
   background: rgba(255, 255, 255, 0.2);
 }
 
+@media (max-width: 768px) {
+  .sidebar {
+    inset: auto 0 0;
+    width: 100%;
+    height: auto;
+    border-top: 1px solid #333;
+    overflow-x: auto;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  }
+  .sidebar .nav {
+    flex-direction: row;
+    align-items: center;
+    width: max-content;
+    align-self: flex-start;
+    gap: 6px;
+  }
+  .sidebar .navItem {
+    width: 74px;
+    min-height: 52px;
+    flex-shrink: 0;
+  }
+  .logoContainer,
+  .userCard,
+  .tooltip {
+    display: none;
+  }
+}

@@ -1,38 +1,57 @@
-import { NextResponse } from 'next/server';
-import Stripe from 'stripe';
-import { getServerSession } from 'next-auth';
-
+import { merchant, denied } from '@/lib/access';
+import { prisma } from '@/lib/prisma';
+import { origin } from '@/lib/shopify';
+import { price, stripe } from '@/lib/billing';
+export async function GET() {
+  return Response.json({ price: await price().catch(() => null) });
+}
 export async function POST(req) {
+  const id = await merchant();
+  if (!id) return denied();
   try {
-    if (!process.env.STRIPE_SECRET_KEY) {
-      return NextResponse.json({ error: 'Stripe secret key non configurée.' }, { status: 500 });
+    const user = await prisma.user.findUnique({ where: { id } });
+    const base = origin() + '/settings';
+    if (user.subscription && user.stripeCustomer) {
+      const portal = await stripe().billingPortal.sessions.create({
+        customer: user.stripeCustomer,
+        return_url: base,
+      });
+      return Response.json({ url: portal.url });
     }
-    const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
-      apiVersion: '2023-10-16',
-    });
-    const session = await getServerSession();
-    
-    // We allow non-authenticated users for now to test, 
-    // or we can require authentication
-    const userEmail = session?.user?.email || undefined;
-
-    const checkoutSession = await stripe.checkout.sessions.create({
-      payment_method_types: ['card'],
-      mode: 'subscription',
-      customer_email: userEmail,
-      line_items: [
-        {
-          price: process.env.STRIPE_PRICE_ID_SCALE,
-          quantity: 1,
-        },
-      ],
-      success_url: `${process.env.NEXT_PUBLIC_APP_URL}/settings?success=true`,
-      cancel_url: `${process.env.NEXT_PUBLIC_APP_URL}/settings?canceled=true`,
-    });
-
-    return NextResponse.json({ url: checkoutSession.url });
-  } catch (err) {
-    console.error('Stripe Checkout Error:', err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    const expected = await price();
+    if (!expected || expected !== (await req.json()).price)
+      return Response.json({ error: 'Offre indisponible. Actualise les tarifs.' }, { status: 409 });
+    const api = stripe();
+    let customer = user.stripeCustomer;
+    if (!customer) {
+      customer = (
+        await api.customers.create(
+          { email: user.email, metadata: { userId: id } },
+          { idempotencyKey: 'customer-' + id },
+        )
+      ).id;
+      await prisma.user.update({ where: { id }, data: { stripeCustomer: customer } });
+    }
+    const existing = await api.subscriptions.list({ customer, status: 'all' });
+    if (existing.data.some((s) => !['canceled', 'incomplete_expired'].includes(s.status)))
+      return Response.json(
+        { error: 'Abonnement existant. Attends sa synchronisation.' },
+        { status: 409 },
+      );
+    const session = await api.checkout.sessions.create(
+      {
+        customer,
+        mode: 'subscription',
+        client_reference_id: id,
+        subscription_data: { metadata: { userId: id } },
+        line_items: [{ price: process.env.STRIPE_PRICE_ID_SCALE, quantity: 1 }],
+        success_url: base + '?payment=return',
+        cancel_url: base,
+      },
+      { idempotencyKey: 'subscribe-' + id + '-' + Math.floor(Date.now() / 1800000) },
+    );
+    return Response.json({ url: session.url });
+  } catch {
+    return Response.json({ error: 'Paiement indisponible.' }, { status: 503 });
   }
 }

@@ -1,6 +1,7 @@
+import { guard } from '@/lib/access';
 import { NextResponse } from 'next/server';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
-import { generateVoice, resolveVoice } from '@/lib/videoPipeline.mjs';
+import { generateVoice, resolveVoice } from '@/lib/voice.mjs';
 
 // Voix de secours Microsoft (France) si ElevenLabs est indisponible
 const EDGE_VOICE_MAP = {
@@ -9,19 +10,26 @@ const EDGE_VOICE_MAP = {
   leo: 'fr-FR-RemyMultilingualNeural',
   hugo: 'fr-FR-HenriNeural',
   nicolas: 'fr-FR-HenriNeural',
-  theo: 'fr-FR-RemyMultilingualNeural'
+  theo: 'fr-FR-RemyMultilingualNeural',
 };
 
 export async function POST(req) {
-  try {
-    const { text, voice = 'victoria' } = await req.json();
+  const access = await guard(req, 'ai');
+  if (access.error) return access.error;
 
-    if (!text) {
+  try {
+    const { text, language = 'fr', voice = 'victoria' } = await req.json();
+
+    if (!text || typeof text !== 'string' || !['fr', 'wo'].includes(language)) {
       return NextResponse.json({ error: 'Texte manquant' }, { status: 400 });
     }
 
-    const cleanText = text.replace(/[*#_~`]+/g, '').trim().slice(0, 3000);
-    const voiceKey = resolveVoice(voice) && Object.keys(EDGE_VOICE_MAP).includes(voice) ? voice : 'victoria';
+    const cleanText = text
+      .replace(/[*#_~`]+/g, '')
+      .trim()
+      .slice(0, 3000);
+    const voiceKey =
+      resolveVoice(voice) && Object.keys(EDGE_VOICE_MAP).includes(voice) ? voice : 'victoria';
 
     // 1. ElevenLabs : voix françaises natives (France)
     if (process.env.ELEVENLABS_API_KEY) {
@@ -29,21 +37,30 @@ export async function POST(req) {
         const { audio } = await generateVoice({
           text: cleanText,
           voiceKey,
-          apiKey: process.env.ELEVENLABS_API_KEY
+          language,
+          apiKey: process.env.ELEVENLABS_API_KEY,
         });
         return new NextResponse(audio, {
           status: 200,
           headers: {
             'Content-Type': 'audio/mpeg',
             'Content-Disposition': 'inline; filename="voiceover.mp3"',
-            'X-Engine': 'ElevenLabs'
-          }
+            'X-Engine': 'ElevenLabs',
+          },
         });
       } catch (err) {
-        console.warn('ElevenLabs indisponible, bascule sur la voix Microsoft :', err.message);
+        console.warn('Voix ElevenLabs indisponible.');
       }
     }
 
+    if (language === 'wo')
+      return Response.json(
+        {
+          error:
+            'Voix wolof indisponible pour ce compte ou cette voix. Vérifie l’accès à Eleven v4 ou essaie une autre voix.',
+        },
+        { status: 503 },
+      );
     // 2. Secours : voix neuronale Microsoft (France)
     try {
       const tts = new MsEdgeTTS();
@@ -58,7 +75,7 @@ export async function POST(req) {
       if (buffer.length > 1000) {
         return new NextResponse(buffer, {
           status: 200,
-          headers: { 'Content-Type': 'audio/mpeg', 'X-Engine': 'EdgeNeural' }
+          headers: { 'Content-Type': 'audio/mpeg', 'X-Engine': 'EdgeNeural' },
         });
       }
     } catch (err) {
@@ -68,6 +85,6 @@ export async function POST(req) {
     return NextResponse.json({ error: 'Échec de la génération vocale' }, { status: 500 });
   } catch (error) {
     console.error('TTS error:', error);
-    return NextResponse.json({ error: 'Erreur synthèse vocale: ' + error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Échec de la synthèse' }, { status: 500 });
   }
 }

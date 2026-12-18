@@ -1,82 +1,49 @@
 import { NextResponse } from 'next/server';
-import { prisma } from "@/lib/prisma";
-import { getServerSession } from "next-auth/next";
-import { authOptions } from "@/app/api/auth/[...nextauth]/route";
-
+import { merchant, denied } from '@/lib/access';
+import { origin, validCallback, seal, graph } from '@/lib/shopify';
+import { prisma } from '@/lib/prisma';
 export async function GET(req) {
+  const id = await merchant();
+  if (!id) return denied();
+  const params = new URL(req.url).searchParams;
+  function finish(query) {
+    const res = NextResponse.redirect(origin() + '/settings?' + query);
+    res.cookies.delete('shopify_nonce');
+    return res;
+  }
   try {
-    const session = await getServerSession(authOptions);
-    if (!session || !session.user) {
-      return NextResponse.redirect(new URL('/login?error=unauthorized', req.url));
-    }
-
-    const { searchParams } = new URL(req.url);
-    const code = searchParams.get('code');
-    const shop = searchParams.get('shop');
-    
-    if (!code || !shop) {
-      return NextResponse.redirect(new URL('/settings?error=missing_params', req.url));
-    }
-
-    const clientId = process.env.SHOPIFY_CLIENT_ID;
-    const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
-
-    if (!clientId || !clientSecret) {
-      console.error("Missing SHOPIFY_CLIENT_ID or SHOPIFY_CLIENT_SECRET env vars");
-      return NextResponse.redirect(new URL('/settings?error=server_config', req.url));
-    }
-
-    // Exchange the authorization code for an access token
-    const tokenResponse = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    if (!validCallback(params, req.cookies.get('shopify_nonce')?.value, id))
+      return finish('error=validation');
+    const domain = params.get('shop');
+    const response = await fetch('https://' + domain + '/admin/oauth/access_token', {
       method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        client_id: clientId,
-        client_secret: clientSecret,
-        code: code
-      })
+        client_id: process.env.SHOPIFY_CLIENT_ID,
+        client_secret: process.env.SHOPIFY_CLIENT_SECRET,
+        code: params.get('code'),
+      }),
     });
-
-    const tokenData = await tokenResponse.json();
-
-    if (!tokenResponse.ok || !tokenData.access_token) {
-      console.error("[Shopify Auth Error]:", tokenData);
-      return NextResponse.redirect(new URL('/settings?error=token_exchange_failed', req.url));
-    }
-
-    // Clean the shop domain for storage
-    const cleanDomain = shop.replace(/^https?:\/\//, '').replace(/\/$/, '').trim();
-
-    // Save the real access token (shpat_...) in the database
-    await prisma.integration.upsert({
-      where: {
-        userId_platform: {
-          userId: session.user.id,
-          platform: 'shopify'
-        }
-      },
-      update: {
-        status: 'connected',
-        keyData: JSON.stringify({
-          domain: cleanDomain,
-          token: tokenData.access_token
-        })
-      },
-      create: {
-        userId: session.user.id,
-        platform: 'shopify',
-        status: 'connected',
-        keyData: JSON.stringify({
-          domain: cleanDomain,
-          token: tokenData.access_token
-        })
-      }
+    const { access_token: token } = await response.json();
+    if (!response.ok || !token) return finish('error=autorisation');
+    const { shop } = await graph({ domain, token }, '{shop{myshopifyDomain currencyCode}}');
+    if (shop.myshopifyDomain !== domain || shop.currencyCode !== 'XOF') return finish('error=devise');
+    const data = { status: 'connected', keyData: seal(id, domain, token) };
+    await prisma.$transaction(async (tx) => {
+      await tx.listing.updateMany({
+        where: { userId: id, domain: { not: domain } },
+        data: { published: false },
+      });
+      await tx.integration.upsert({
+        where: { userId_platform: { userId: id, platform: 'shopify' } },
+        create: { userId: id, platform: 'shopify', ...data },
+        update: data,
+      });
     });
-
-    return NextResponse.redirect(new URL('/settings?shopify=connected', req.url));
-
-  } catch (error) {
-    console.error("Callback Error:", error);
-    return NextResponse.redirect(new URL('/settings?error=server_error', req.url));
+    return finish('shopify=connected');
+  } catch {
+    return finish('error=connexion');
   }
 }
